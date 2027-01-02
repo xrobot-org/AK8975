@@ -10,12 +10,14 @@ depends: []
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
+#include "gpio.hpp"
 #include "libxr_def.hpp"
 #include "logger.hpp"
 #include "message.hpp"
@@ -37,8 +39,10 @@ class AK8975
    *        Construct AK8975: configure the SPI, check the chip ID, trigger the first
    *        measurement and create the sampling thread.
    *
-   * @param spi AK8975 所在的 SPI。
-   *            SPI of the AK8975.
+   * @param spi AK8975 所在的 SPI 总线。
+   *            SPI bus of the AK8975.
+   * @param cs AK8975 的片选 GPIO（低电平有效）。
+   *           Chip-select GPIO of the AK8975 (active low).
    * @param ramfs 接收 `ak8975` 命令的 RamFS。
    *              RamFS that receives the `ak8975` command.
    * @param rotation 传感器坐标系到应用坐标系的四元数 (w, x, y, z)。
@@ -53,6 +57,7 @@ class AK8975
    */
   AK8975(
       LibXR::SPI& spi,
+      LibXR::GPIO& cs,
       LibXR::RamFS& ramfs,
       LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
       const char* data_topic_name = "ak8975_mag",
@@ -60,22 +65,30 @@ class AK8975
       size_t task_stack_depth = 1024)
       : sample_period_ms_(sample_period_ms),
         topic_(LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(data_topic_name)),
-        spi_(std::addressof(spi)),
+        spi_dev_(spi.RegisterDevice(&cs, false)),
+        spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         rotation_(std::move(rotation)),
-        op_spi_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("ak8975", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
 
-    ASSERT(spi_->SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
-                            .clock_phase = LibXR::SPI::ClockPhase::EDGE_2,
-                            .prescaler = LibXR::SPI::Prescaler::DIV_4}) ==
-           LibXR::ErrorCode::OK);
+    cs.Write(true);
+    {
+      auto lock_guard = spi_lock_();
+      ASSERT(lock_guard.Error() == LibXR::ErrorCode::OK);
+      ASSERT(spi_dev_.GetBus().SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
+                                          .clock_phase = LibXR::SPI::ClockPhase::EDGE_2,
+                                          .prescaler = LibXR::SPI::Prescaler::DIV_4}) ==
+             LibXR::ErrorCode::OK);
+    }
 
-    chip_id_ = ReadReg(REG_WIA);
-    ASSERT(chip_id_ == 0x48);
+    bool id_ok = false;
+    chip_id_ = ReadReg(REG_WIA, &id_ok);
+    ASSERT(id_ok && chip_id_ == 0x48);
 
-    TriggerMeasurement();
+    (void)TriggerMeasurement();
 
     XR_LOG_PASS("AK8975: Init succeeded.");
 
@@ -103,29 +116,52 @@ class AK8975
    */
   void RequestMagCalibration()
   {
-    mag_cali_requested_.store(true, std::memory_order_release);
+    mag_cali_requested_.store(1U, std::memory_order_release);
   }
 
  private:
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
   static constexpr uint8_t REG_WIA = 0x00;
   static constexpr uint8_t REG_HXL = 0x03;
   static constexpr uint8_t REG_CNTL = 0x0A;
 
-  void WriteReg(uint8_t reg, uint8_t value) { spi_->MemWrite(reg, value, op_spi_); }
+  bool WriteReg(uint8_t reg, uint8_t value)
+  {
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), value};
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx))) ==
+           LibXR::ErrorCode::OK;
+  }
 
-  uint8_t ReadReg(uint8_t reg)
+  uint8_t ReadReg(uint8_t reg, bool* ok = nullptr)
   {
     uint8_t value = 0;
-    spi_->MemRead(reg, {&value, 1}, op_spi_);
-    return value;
+    const bool success = ReadRegs(reg, &value, 1U);
+    if (ok != nullptr)
+    {
+      *ok = success;
+    }
+    return success ? value : 0U;
   }
 
-  void ReadRegs(uint8_t reg, uint8_t* data, size_t size)
+  bool ReadRegs(uint8_t reg, uint8_t* data, size_t size)
   {
-    spi_->MemRead(reg, {data, size}, op_spi_);
+    if (data == nullptr || size == 0U || size + 1U > sizeof(tx_buf_))
+    {
+      return false;
+    }
+    std::memset(tx_buf_, 0, size + 1U);
+    tx_buf_[0] = static_cast<uint8_t>(reg | 0x80U);
+    const auto ans = sync_rw_(LibXR::RawData(rx_buf_, size + 1U),
+                              LibXR::ConstRawData(tx_buf_, size + 1U));
+    if (ans != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    std::memcpy(data, rx_buf_ + 1U, size);
+    return true;
   }
 
-  void TriggerMeasurement() { WriteReg(REG_CNTL, 0x01); }
+  bool TriggerMeasurement() { return WriteReg(REG_CNTL, 0x01); }
 
   void BeginCalibration()
   {
@@ -136,10 +172,14 @@ class AK8975
     XR_LOG_PASS("AK8975: Mag calibration started.");
   }
 
-  void Update()
+  bool Update()
   {
     uint8_t raw[6] = {0};
-    ReadRegs(REG_HXL, raw, sizeof(raw));
+    if (!ReadRegs(REG_HXL, raw, sizeof(raw)))
+    {
+      (void)TriggerMeasurement();
+      return false;
+    }
 
     int16_t tmp_x = static_cast<int16_t>((static_cast<uint16_t>(raw[1]) << 8) | raw[0]);
     int16_t tmp_y = static_cast<int16_t>((static_cast<uint16_t>(raw[3]) << 8) | raw[2]);
@@ -179,12 +219,13 @@ class AK8975
     mapped[2] *= scale_[2];
     mag_data_ = rotation_ * mapped;
 
-    TriggerMeasurement();
+    (void)TriggerMeasurement();
+    return true;
   }
 
   void CheckCalibrationRequest()
   {
-    if (mag_cali_requested_.exchange(false, std::memory_order_acq_rel))
+    if (mag_cali_requested_.exchange(0U, std::memory_order_acq_rel) != 0U)
     {
       BeginCalibration();
     }
@@ -192,11 +233,20 @@ class AK8975
 
   static void ThreadFunc(AK8975* ak8975)
   {
+    bool read_failed = false;
     while (true)
     {
       ak8975->CheckCalibrationRequest();
-      ak8975->Update();
-      ak8975->topic_.Publish(ak8975->mag_data_);
+      if (ak8975->Update())
+      {
+        read_failed = false;
+        ak8975->topic_.Publish(ak8975->mag_data_);
+      }
+      else if (!read_failed)
+      {
+        read_failed = true;
+        XR_LOG_WARN("AK8975: SPI read failed.");
+      }
       LibXR::Thread::Sleep(ak8975->sample_period_ms_);
     }
   }
@@ -235,17 +285,19 @@ class AK8975
   uint8_t chip_id_ = 0;
   Eigen::Matrix<float, 3, 1> mag_data_ = Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f);
   LibXR::Topic topic_;
-  LibXR::SPI* spi_;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::Sync<&LibXR::BusDevice::Lock> spi_lock_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
+  uint8_t tx_buf_[8] = {};
+  uint8_t rx_buf_[8] = {};
   LibXR::Quaternion<float> rotation_;
   bool calibrating_ = false;
-  std::atomic<bool> mag_cali_requested_{false};
+  std::atomic<uint32_t> mag_cali_requested_{0U};
   uint32_t cali_end_time_ms_ = 0;
   std::array<int16_t, 3> cali_min_ = {INT16_MAX, INT16_MAX, INT16_MAX};
   std::array<int16_t, 3> cali_max_ = {INT16_MIN, INT16_MIN, INT16_MIN};
   Eigen::Matrix<float, 3, 1> offset_ = Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f);
   Eigen::Matrix<float, 3, 1> scale_ = Eigen::Matrix<float, 3, 1>(1.0f, 1.0f, 1.0f);
-  LibXR::Semaphore sem_spi_;
-  LibXR::SPI::OperationRW op_spi_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Thread thread_;
 };

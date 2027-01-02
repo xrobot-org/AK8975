@@ -34,6 +34,7 @@ The Module registers the command `ak8975` in RamFS:
 
 ```cpp
 AK8975(LibXR::SPI& spi,
+       LibXR::GPIO& cs,
        LibXR::RamFS& ramfs,
        LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
        const char* data_topic_name = "ak8975_mag",
@@ -43,7 +44,8 @@ AK8975(LibXR::SPI& spi,
 
 依赖：
 
-- `spi`：AK8975 所在的 `LibXR::SPI`，取自 BSP 的硬件注册（`XR_REGISTER`）。
+- `spi`：AK8975 所在的 `LibXR::SPI` 总线，取自 BSP 的硬件注册（`XR_REGISTER`）。
+- `cs`：AK8975 的片选 `LibXR::GPIO`（低电平有效），取自 BSP 的硬件注册。
 - `ramfs`：接收 `ak8975` 命令的 `LibXR::RamFS`，取自 BSP 的硬件注册。
 
 配置参数：
@@ -55,7 +57,8 @@ AK8975(LibXR::SPI& spi,
 
 Dependencies:
 
-- `spi`: the `LibXR::SPI` of the AK8975, taken from the BSP's Registration (`XR_REGISTER`).
+- `spi`: the `LibXR::SPI` bus of the AK8975, taken from the BSP's Registration (`XR_REGISTER`).
+- `cs`: the active-low chip-select `LibXR::GPIO` of the AK8975, taken from the BSP's Registration.
 - `ramfs`: the `LibXR::RamFS` that receives the `ak8975` command, taken from the BSP's Registration.
 
 Configuration parameters:
@@ -77,9 +80,9 @@ Configuration parameters:
 
 ## 4. 配置示例 / Configuration Example
 
-`xrobot instance add xrobot-org/AK8975` 写入的实例，`spi` 与 `ramfs` 填写为 BSP 中注册的名称：
+`xrobot instance add xrobot-org/AK8975` 写入的实例，`spi`、`cs` 与 `ramfs` 填写为 BSP 中注册的名称：
 
-An instance written by `xrobot instance add xrobot-org/AK8975`, with `spi` and `ramfs` set to names registered by the BSP:
+An instance written by `xrobot instance add xrobot-org/AK8975`, with `spi`, `cs` and `ramfs` set to names registered by the BSP:
 
 ```yaml
 modules:
@@ -87,6 +90,7 @@ modules:
     id: ak8975_0
     args:
       - spi: spi_ak8975
+      - cs: ak8975_cs
       - ramfs: ramfs
       - rotation: '{1.0f, 0.0f, 0.0f, 0.0f}'
       - data_topic_name: "ak8975_mag"
