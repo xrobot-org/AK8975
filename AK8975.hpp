@@ -24,6 +24,7 @@ depends: []
 #include "ramfs.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
 #include "transform.hpp"
 
 /**
@@ -55,40 +56,27 @@ class AK8975
    * @param task_stack_depth 采样线程栈深。
    *                         Stack depth of the sampling thread.
    */
-  AK8975(
-      LibXR::SPI& spi,
-      LibXR::GPIO& cs,
-      LibXR::RamFS& ramfs,
-      LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
-      const char* data_topic_name = "ak8975_mag",
-      uint32_t sample_period_ms = 20,
-      size_t task_stack_depth = 1024)
+  AK8975(LibXR::SPI& spi, LibXR::GPIO& cs, LibXR::RamFS& ramfs,
+         LibXR::Quaternion<float>&& rotation = {1.0f, 0.0f, 0.0f, 0.0f},
+         const char* data_topic_name = "ak8975_mag", uint32_t sample_period_ms = 20,
+         size_t task_stack_depth = 1024)
       : sample_period_ms_(sample_period_ms),
         topic_(LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(data_topic_name)),
         spi_dev_(spi.RegisterDevice(&cs, false)),
         spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
         sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
-                                 std::chrono::milliseconds{kSpiTimeoutMs})),
+                                 std::chrono::milliseconds{SPI_TIMEOUT_MS})),
         rotation_(std::move(rotation)),
         cmd_file_(LibXR::RamFS::CreateFile("ak8975", CommandFunc, this))
   {
-    ramfs.Add(cmd_file_);
-
     cs.Write(true);
+    while (!Init())
     {
-      auto lock_guard = spi_lock_();
-      ASSERT(lock_guard.Error() == LibXR::ErrorCode::OK);
-      ASSERT(spi_dev_.GetBus().SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
-                                          .clock_phase = LibXR::SPI::ClockPhase::EDGE_2,
-                                          .prescaler = LibXR::SPI::Prescaler::DIV_4}) ==
-             LibXR::ErrorCode::OK);
+      XR_LOG_ERROR("AK8975: Init failed, retrying...");
+      LibXR::Thread::Sleep(100);
     }
 
-    bool id_ok = false;
-    chip_id_ = ReadReg(REG_WIA, &id_ok);
-    ASSERT(id_ok && chip_id_ == 0x48);
-
-    (void)TriggerMeasurement();
+    ramfs.Add(cmd_file_);
 
     XR_LOG_PASS("AK8975: Init succeeded.");
 
@@ -120,10 +108,42 @@ class AK8975
   }
 
  private:
-  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  static constexpr uint32_t SPI_TIMEOUT_MS = 20U;
+  static constexpr uint32_t CALI_DURATION_MS = 15000U;
   static constexpr uint8_t REG_WIA = 0x00;
   static constexpr uint8_t REG_HXL = 0x03;
+  static constexpr uint8_t REG_ST2 = 0x09;
   static constexpr uint8_t REG_CNTL = 0x0A;
+  static constexpr uint8_t ST2_DERR = 0x04;
+  static constexpr uint8_t ST2_HOFL = 0x08;
+
+  bool Init()
+  {
+    {
+      auto lock_guard = spi_lock_();
+      if (lock_guard.Error() != LibXR::ErrorCode::OK)
+      {
+        return false;
+      }
+      const auto cfg_ans =
+          spi_dev_.GetBus().SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
+                                       .clock_phase = LibXR::SPI::ClockPhase::EDGE_2,
+                                       .prescaler = LibXR::SPI::Prescaler::DIV_4});
+      if (cfg_ans != LibXR::ErrorCode::OK)
+      {
+        return false;
+      }
+    }
+
+    bool id_ok = false;
+    chip_id_ = ReadReg(REG_WIA, &id_ok);
+    if (!id_ok || chip_id_ != 0x48U)
+    {
+      return false;
+    }
+
+    return TriggerMeasurement();
+  }
 
   bool WriteReg(uint8_t reg, uint8_t value)
   {
@@ -166,16 +186,16 @@ class AK8975
   void BeginCalibration()
   {
     calibrating_ = true;
-    cali_end_time_ms_ = LibXR::Thread::GetTime() + 15000;
-    cali_min_.fill(INT16_MAX);
-    cali_max_.fill(INT16_MIN);
+    cali_start_ms_ = LibXR::Timebase::GetMilliseconds();
+    cali_min_.fill(1.0e9f);
+    cali_max_.fill(-1.0e9f);
     XR_LOG_PASS("AK8975: Mag calibration started.");
   }
 
   bool Update()
   {
-    uint8_t raw[6] = {0};
-    if (!ReadRegs(REG_HXL, raw, sizeof(raw)))
+    uint8_t raw[7] = {0};
+    if (!ReadRegs(REG_HXL, raw, sizeof(raw)) || (raw[6] & (ST2_DERR | ST2_HOFL)) != 0U)
     {
       (void)TriggerMeasurement();
       return false;
@@ -192,20 +212,20 @@ class AK8975
     {
       for (int i = 0; i < 3; ++i)
       {
-        cali_min_[i] = std::min(cali_min_[i], static_cast<int16_t>(mapped[i]));
-        cali_max_[i] = std::max(cali_max_[i], static_cast<int16_t>(mapped[i]));
+        cali_min_[i] = std::min(cali_min_[i], mapped[i]);
+        cali_max_[i] = std::max(cali_max_[i], mapped[i]);
       }
 
-      if (LibXR::Thread::GetTime() >= cali_end_time_ms_)
+      if ((LibXR::Timebase::GetMilliseconds() - cali_start_ms_).ToMillisecond() >=
+          CALI_DURATION_MS)
       {
         Eigen::Matrix<float, 3, 1> range;
-        range << static_cast<float>(cali_max_[0] - cali_min_[0]),
-            static_cast<float>(cali_max_[1] - cali_min_[1]),
-            static_cast<float>(cali_max_[2] - cali_min_[2]);
+        range << (cali_max_[0] - cali_min_[0]), (cali_max_[1] - cali_min_[1]),
+            (cali_max_[2] - cali_min_[2]);
         const float avg_radius = (range[0] + range[1] + range[2]) / 3.0f;
         for (int i = 0; i < 3; ++i)
         {
-          offset_[i] = static_cast<float>(cali_max_[i] + cali_min_[i]) * 0.5f;
+          offset_[i] = (cali_max_[i] + cali_min_[i]) * 0.5f;
           scale_[i] = range[i] > 1.0f ? avg_radius / range[i] : 1.0f;
         }
         calibrating_ = false;
@@ -293,9 +313,9 @@ class AK8975
   LibXR::Quaternion<float> rotation_;
   bool calibrating_ = false;
   std::atomic<uint32_t> mag_cali_requested_{0U};
-  uint32_t cali_end_time_ms_ = 0;
-  std::array<int16_t, 3> cali_min_ = {INT16_MAX, INT16_MAX, INT16_MAX};
-  std::array<int16_t, 3> cali_max_ = {INT16_MIN, INT16_MIN, INT16_MIN};
+  LibXR::MillisecondTimestamp cali_start_ms_{};
+  std::array<float, 3> cali_min_ = {1.0e9f, 1.0e9f, 1.0e9f};
+  std::array<float, 3> cali_max_ = {-1.0e9f, -1.0e9f, -1.0e9f};
   Eigen::Matrix<float, 3, 1> offset_ = Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f);
   Eigen::Matrix<float, 3, 1> scale_ = Eigen::Matrix<float, 3, 1>(1.0f, 1.0f, 1.0f);
   LibXR::RamFS::File cmd_file_;
